@@ -33,6 +33,13 @@ def _check_length(s: str) -> None:
         raise ValueError(f"Input exceeds maximum allowed length ({MAX_INPUT_CHARS} characters).")
 
 
+def _signed_int_to_twos_complement(val: int) -> bytes:
+    """Encode a negative integer into the minimal whole-byte two's complement representation."""
+    # Example: -1..-128 -> bit_length of (val + 1) is 0..7 -> (0..7 + 8) // 8 = 1 byte
+    byte_len = ((val + 1).bit_length() + 8) // 8
+    return val.to_bytes(byte_len, byteorder="big", signed=True)
+
+
 def decode_from_bits(s: str) -> bytes:
     _check_length(s)
     cleaned = "".join(s.split())
@@ -58,17 +65,29 @@ def decode_from_hex(s: str) -> bytes:
         raise ValueError("Invalid hexadecimal characters found.") from exc
 
 
-def decode_from_decimal(s: str) -> bytes:
+def decode_from_decimal(s: str, negate: bool = False) -> bytes:
     _check_length(s)
     tokens = [t.strip() for t in s.replace(",", " ").split() if t.strip()]
     if not tokens:
         raise ValueError("Empty decimal input.")
 
+    # Allow inline '-s <num>' or '--signed <num>' modifier inside interactive mode too
+    if tokens[0] in ("-s", "--signed"):
+        negate = True
+        tokens = tokens[1:]
+        if not tokens:
+            raise ValueError("Missing decimal value after '-s' / '--signed' modifier.")
+
     try:
         if len(tokens) == 1:
             val = int(tokens[0], 10)
+            if negate:
+                if val == 0:
+                    return b"\x00"
+                val = -abs(val)
+
             if val < 0:
-                raise ValueError("Negative values are not supported (use unsigned integers).")
+                return _signed_int_to_twos_complement(val)
             if val == 0:
                 return b"\x00"
             byte_len = (val.bit_length() + 7) // 8
@@ -77,9 +96,14 @@ def decode_from_decimal(s: str) -> bytes:
         out = bytearray()
         for t in tokens:
             val = int(t, 10)
-            if not (0 <= val <= 255):
-                raise ValueError(f"Byte value out of range (0-255): {val}")
-            out.append(val)
+            if negate and val > 0:
+                val = -val
+            if -128 <= val < 0:
+                out.append(val & 0xFF)
+            elif 0 <= val <= 255:
+                out.append(val)
+            else:
+                raise ValueError(f"Byte value out of range (-128 to 255): {val}")
         return bytes(out)
     except ValueError as exc:
         msg = str(exc)
@@ -245,24 +269,28 @@ def print_conversions(data: bytes, mode: str) -> None:
         dec_uint_str = "<integer exceeds Python safe digit conversion limit>"
         dec_sint_str = "<integer exceeds Python safe digit conversion limit>"
 
+    # Output strictly follows the B-H-D-B-U order ([1] bits -> [7] utf16)
     print(f"\n--- Results ({len(data)} byte{'s' if len(data) != 1 else ''}) ---")
-    if mode != "utf16":
-        print(f"UTF-16:           {utf16_out}")
-    if mode != "utf8":
-        print(f"UTF-8:            {utf8_out}")
-    if mode != "ascii":
-        print(f"ASCII:            {ascii_out}")
     if mode != "bits":
         print(f"Bits:             {bits_out}")
     if mode != "hex":
         print(f"Hex:              {hex_out}")
+
+    # Always show unsigned & two's complement decimal readings (crucial even in decimal mode!)
+    if mode != "decimal":
+        print(f"Decimal (bytes):  {dec_bytes_out}")
+    print(f"Decimal (uint):   {dec_uint_str}")
+    print(f"Decimal (2's c):  {dec_sint_str}")
+
     if mode != "bytes":
         print(f'Python bytes:     b"{escaped_out}"')
         print(f"Shell printf:     printf '{escaped_out}'")
-    if mode != "decimal":
-        print(f"Decimal (bytes):  {dec_bytes_out}")
-        print(f"Decimal (uint):   {dec_uint_str}")
-        print(f"Decimal (2's c):  {dec_sint_str}")
+    if mode != "ascii":
+        print(f"ASCII:            {ascii_out}")
+    if mode != "utf8":
+        print(f"UTF-8:            {utf8_out}")
+    if mode != "utf16":
+        print(f"UTF-16:           {utf16_out}")
     print()
 
 
@@ -279,7 +307,7 @@ def ask_mode() -> str:
     print("\nSelect input format:")
     print("  [1] bits    (e.g. 11100010 or 01000001 01000010)")
     print("  [2] hex     (e.g. deadbeef or 0xe4 or \\xe4\\xed)")
-    print("  [3] decimal (e.g. 228 237 128 or a single integer)")
+    print("  [3] decimal (e.g. 133, -s 35, -35, or 228 237 128)")
     print("  [4] bytes   (e.g. \\xe4\\xed\\x80\\x82 or b'\\xe2')")
     print("  [5] ascii   (e.g. hello or password)")
     print("  [6] utf8    (e.g. Unicode text or emoji)")
@@ -299,7 +327,14 @@ def interactive_loop(initial_mode: str | None = None) -> None:
     mode = initial_mode if initial_mode else ask_mode()
 
     while True:
-        prompt = f"Enter [{mode.upper()}] value ('change' to switch format, 'exit' to quit): "
+        if mode == "decimal":
+            prompt = (
+                "Enter [DECIMAL] value (prefix '-s ' or '-' for signed negative, "
+                "'change' to switch, 'exit' to quit): "
+            )
+        else:
+            prompt = f"Enter [{mode.upper()}] value ('change' to switch format, 'exit' to quit): "
+
         raw_input = input(prompt)
         cmd = raw_input.strip().lower()
 
@@ -330,6 +365,12 @@ def main() -> None:
         help="Start directly in this input format (or decode a one-shot value if provided).",
     )
     parser.add_argument(
+        "-s",
+        "--signed",
+        action="store_true",
+        help="Treat the decimal input value as a negative signed (two's complement) integer (e.g. bhdbu-dec -s 35 -> -35).",
+    )
+    parser.add_argument(
         "value",
         nargs="?",
         help="Optional value for one-shot non-interactive conversion.",
@@ -342,9 +383,18 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.signed:
+            if args.mode is not None and args.mode != "decimal":
+                raise ValueError("The '-s' / '--signed' modifier can only be used with decimal mode.")
+            args.mode = "decimal"
+
         if args.value is not None:
             mode = args.mode if args.mode else ask_mode()
-            data = DECODERS[mode](args.value)
+            if mode == "decimal":
+                data = decode_from_decimal(args.value, negate=args.signed)
+            else:
+                data = DECODERS[mode](args.value)
+
             if args.raw:
                 sys.stdout.buffer.write(data)
             else:
