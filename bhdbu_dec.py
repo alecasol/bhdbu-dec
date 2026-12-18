@@ -5,16 +5,20 @@ bhdbu-dec - Interactive Unix CLI decoder for Bits, Hex, Decimal, Bytes, and Unic
 
 import argparse
 import base64
+import os
 import re
+import signal
 import sys
+import unicodedata
 
 try:
     import readline  # noqa: F401
 except ImportError:
     pass
 
-# Safety cap (~64 KB of input text) to prevent accidental memory/CPU spikes on huge pastes
+# Safety caps to prevent accidental memory/CPU spikes on huge pastes or pipes
 MAX_INPUT_CHARS = 65_536
+MAX_OUTPUT_BYTES = 16_384
 
 _SIMPLE_ESCAPES = {
     "\\": 0x5C,
@@ -38,6 +42,41 @@ MODE_ALIASES = {
     "6": "utf8", "u": "utf8", "u8": "utf8", "utf8": "utf8", "utf-8": "utf8",
     "7": "utf16", "u16": "utf16", "utf16": "utf16", "utf-16": "utf16", "utf16le": "utf16",
 }
+
+
+class Palette:
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+
+    def _wrap(self, code: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        return f"\x1b[{code}m{text}\x1b[0m"
+
+    def header(self, text: str) -> str:
+        return self._wrap("1;36", text)
+
+    def label(self, text: str) -> str:
+        return self._wrap("36", text)
+
+    def accent(self, text: str) -> str:
+        return self._wrap("1;33", text)
+
+    def muted(self, text: str) -> str:
+        return self._wrap("2", text)
+
+    def error(self, text: str) -> str:
+        return self._wrap("1;31", text)
+
+
+def _colors_enabled(no_color_flag: bool) -> bool:
+    if no_color_flag:
+        return False
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return sys.stdout.isatty()
 
 
 def _check_length(s: str) -> None:
@@ -91,7 +130,6 @@ def _signed_int_to_twos_complement(val: int, width_bytes: int | None = None) -> 
 
 def decode_from_bits(s: str) -> bytes:
     _check_length(s)
-    # Strip whitespace, underscores, and 0b/0B prefixes
     tokens = s.replace("_", " ").split()
     cleaned_parts = []
     for tok in tokens:
@@ -105,7 +143,6 @@ def decode_from_bits(s: str) -> bytes:
     if not (set(cleaned) <= {"0", "1"}):
         raise ValueError("Non-binary characters found in bitstream (use only 0, 1, spaces, '_', or '0b').")
 
-    # Auto left-pad with zeros to the nearest byte boundary if needed
     rem = len(cleaned) % 8
     if rem != 0:
         cleaned = ("0" * (8 - rem)) + cleaned
@@ -115,7 +152,6 @@ def decode_from_bits(s: str) -> bytes:
 
 def decode_from_hex(s: str) -> bytes:
     _check_length(s)
-    # Remove common hex prefixes and separators (0x, 0X, \x, spaces, colons, commas, hyphens, underscores)
     cleaned = re.sub(r"(?i)0x|\\x", "", s.strip())
     cleaned = re.sub(r"[\s:,_-]+", "", cleaned)
     if not cleaned:
@@ -135,7 +171,7 @@ def decode_from_decimal(
     little_endian: bool = False,
 ) -> tuple[bytes, bool]:
     """
-    Decode decimal input. Returns (decoded_bytes_in_big_endian_or_flipped, is_little_endian_applied).
+    Decode decimal input. Returns (decoded_bytes, is_little_endian_applied).
     Supports inline modifiers in interactive mode: -s/--signed, -w/--width <N>, -l/--le.
     """
     _check_length(s)
@@ -300,7 +336,6 @@ def decode_from_utf16(s: str) -> bytes:
     _check_length(s)
     if not s:
         raise ValueError("Empty UTF-16 input.")
-    # Encode as clean UTF-16LE without prepending a 2-byte BOM (standard for CTF/Windows payloads)
     return s.encode("utf-16le")
 
 
@@ -365,26 +400,37 @@ def format_ascii_safe(data: bytes) -> str:
     return "".join(parts)
 
 
+def _sanitize_unicode_text(decoded: str) -> str:
+    """Neutralize control chars, ANSI escapes, bidi overrides, and invisible separators."""
+    out = []
+    for ch in decoded:
+        cat = unicodedata.category(ch)
+        if not ch.isprintable() or cat in ("Cc", "Cf", "Zl", "Zp"):
+            out.append(f"<U+{ord(ch):04X}>")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def format_utf8_safe(data: bytes) -> str:
     try:
         decoded = data.decode("utf-8")
     except UnicodeDecodeError:
         return "<invalid UTF-8 sequence>"
-    return "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in decoded)
+    return _sanitize_unicode_text(decoded)
 
 
 def format_utf16_safe(data: bytes) -> str:
     if len(data) % 2 != 0:
         return "<invalid UTF-16LE sequence (odd byte length)>"
     try:
-        # Respect BOM if present, otherwise decode as UTF-16LE
         if data.startswith((b"\xff\xfe", b"\xfe\xff")):
             decoded = data.decode("utf-16")
         else:
             decoded = data.decode("utf-16le")
     except UnicodeDecodeError:
         return "<invalid UTF-16 sequence>"
-    return "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in decoded)
+    return _sanitize_unicode_text(decoded)
 
 
 def _safe_int_str(val: int) -> str:
@@ -394,7 +440,16 @@ def _safe_int_str(val: int) -> str:
         return "<integer exceeds Python safe digit conversion limit>"
 
 
-def print_conversions(data: bytes, mode: str, little_endian: bool = False) -> None:
+def _row(palette: Palette, label: str, value: str) -> None:
+    print(f"  {palette.label(f'{label:<18}')} {value}")
+
+
+def print_conversions(data: bytes, mode: str, palette: Palette, little_endian: bool = False) -> None:
+    if len(data) > MAX_OUTPUT_BYTES:
+        raise ValueError(
+            f"Decoded output is {len(data)} bytes (exceeds {MAX_OUTPUT_BYTES}-byte display limit; use --raw)."
+        )
+
     bits_compact = encode_to_bits_compact(data)
     bits_grouped = encode_to_bits_grouped(data)
     hex_out = data.hex()
@@ -412,55 +467,54 @@ def print_conversions(data: bytes, mode: str, little_endian: bool = False) -> No
     dec_uint_str = _safe_int_str(dec_int_out)
     dec_sint_str = _safe_int_str(signed_int_out)
 
-    endian_tag = " [Little-Endian]" if little_endian else ""
-    print(f"\n--- Results ({len(data)} byte{'s' if len(data) != 1 else ''}{endian_tag}) ---")
+    endian_tag = " · LE" if little_endian else ""
+    byte_word = "byte" if len(data) == 1 else "bytes"
+    print(f"\n{palette.header(f'┌─ bhdbu-dec · {len(data)} {byte_word}{endian_tag} ─┐')}")
 
     # [1] Bits - separate lines for compact and grouped when multi-byte
     if mode != "bits":
         if len(data) == 1:
-            print(f"Bits:             {bits_compact}")
+            _row(palette, "Bits:", bits_compact)
         else:
-            print(f"Bits (compact):   {bits_compact}")
-            print(f"Bits (grouped):   {bits_grouped}")
+            _row(palette, "Bits (compact):", bits_compact)
+            _row(palette, "Bits (grouped):", bits_grouped)
     elif len(data) > 1:
-        # Even in bits mode, having both compact & grouped normalized views is handy
-        print(f"Bits (compact):   {bits_compact}")
-        print(f"Bits (grouped):   {bits_grouped}")
+        _row(palette, "Bits (compact):", bits_compact)
+        _row(palette, "Bits (grouped):", bits_grouped)
 
     # [2] Hex
     if mode != "hex":
-        print(f"Hex:              {hex_out}")
+        _row(palette, "Hex:", hex_out)
     if len(data) > 1 and not little_endian:
-        le_hex = data[::-1].hex()
-        print(f"Hex (LE bytes):   {le_hex}")
+        _row(palette, "Hex (LE bytes):", palette.muted(data[::-1].hex()))
 
     # [3] Decimal
     if mode != "decimal":
-        print(f"Decimal (bytes):  {dec_bytes_out}")
-    print(f"Decimal (uint):   {dec_uint_str}")
-    print(f"Decimal (2's c):  {dec_sint_str}")
+        _row(palette, "Decimal (bytes):", dec_bytes_out)
+    _row(palette, "Decimal (uint):", palette.accent(dec_uint_str))
+    _row(palette, "Decimal (2's c):", palette.accent(dec_sint_str))
 
     # [4] Bytes & Shell / Base64
     if mode != "bytes":
-        print(f'Python bytes:     b"{escaped_out}"')
+        _row(palette, "Python bytes:", f'b"{escaped_out}"')
         if len(data) > 1 and not little_endian:
-            le_escaped = format_escape_bytes(data[::-1])
-            print(f'Python bytes LE:  b"{le_escaped}"')
-        print(f"Shell printf:     printf '{escaped_out}'")
-    print(f"Base64:           {b64_out}")
+            _row(palette, "Python bytes LE:", palette.muted(f'b"{format_escape_bytes(data[::-1])}"'))
+        _row(palette, "Shell printf:", f"printf '{escaped_out}'")
+    _row(palette, "Base64:", b64_out)
 
     # [5-7] Text / Unicode
     if mode != "ascii":
-        print(f"ASCII:            {ascii_out}")
+        _row(palette, "ASCII:", ascii_out)
     if mode != "utf8":
-        print(f"UTF-8:            {utf8_out}")
+        _row(palette, "UTF-8:", utf8_out)
     if mode != "utf16":
-        print(f"UTF-16LE:         {utf16_out}")
-    print()
+        _row(palette, "UTF-16LE:", utf16_out)
+
+    print(palette.header("└" + "─" * 34 + "┘\n"))
 
 
-def ask_mode() -> str:
-    print("\nSelect input format:")
+def ask_mode(palette: Palette) -> str:
+    print(f"\n{palette.header('Select input format:')}")
     print("  [1] bits    (e.g. 11100010, 0b101, or 01000001_01000010)")
     print("  [2] hex     (e.g. deadbeef, 0xe4, de:ad:be:ef, or \\xe4\\xed)")
     print("  [3] decimal (e.g. 133, -s 35, -35 -w 4 -l, or 228 237 128)")
@@ -468,46 +522,53 @@ def ask_mode() -> str:
     print("  [5] ascii   (e.g. hello or password)")
     print("  [6] utf8    (e.g. Unicode text or emoji)")
     print("  [7] utf16   (e.g. text to encode as UTF-16LE)")
-    print("  (Tip: type ':h <val>', ':b <val>', ':d <val>' at any prompt for quick switch/eval)")
-    print("  (Type 'exit' or press Ctrl+C to quit)")
+    print(palette.muted("  (Tip: ':h <val>', ':b <val>', ':d <val>' for quick switch/eval · 'exit' to quit)"))
 
     while True:
-        choice = input("Choice [1-7]: ").strip().lower()
+        choice = input(palette.label("Choice [1-7]: ")).strip().lower()
         if choice == "exit":
             sys.exit(0)
         if choice in MODE_ALIASES:
             return MODE_ALIASES[choice]
-        print("Invalid choice. Enter 1-7, format name, or 'exit'.")
+        print(palette.error("Invalid choice. Enter 1-7, format name, or 'exit'."))
+
+
+def _format_ctx_tags(width_bytes: int | None, little_endian: bool) -> str:
+    tags = []
+    if width_bytes is not None:
+        tags.append(f"w={width_bytes}B")
+    if little_endian:
+        tags.append("LE")
+    return f" {' '.join(tags)}" if tags else ""
 
 
 def interactive_loop(
+    palette: Palette,
     initial_mode: str | None = None,
     default_width: int | None = None,
     default_le: bool = False,
 ) -> None:
-    mode = initial_mode if initial_mode else ask_mode()
+    mode = initial_mode if initial_mode else ask_mode(palette)
+    ctx = _format_ctx_tags(default_width, default_le)
 
     while True:
         if mode == "decimal":
-            prompt = (
-                "Enter [DECIMAL] value ('-s'/'-w N'/'-l' allowed, ':mode', 'change', 'exit'): "
-            )
+            prompt = f"[{mode.upper()}{ctx}] ('-s'/'-w N'/'-l', ':mode', 'change', 'exit'): "
         else:
-            prompt = f"Enter [{mode.upper()}] value (':mode [val]', 'change', 'exit'): "
+            prompt = f"[{mode.upper()}{ctx}] (':mode [val]', 'change', 'exit'): "
 
-        raw_input = input(prompt)
+        raw_input = input(palette.label(prompt))
         stripped = raw_input.strip()
         cmd = stripped.lower()
 
         if cmd == "exit":
             break
         if cmd == "change":
-            mode = ask_mode()
+            mode = ask_mode(palette)
             continue
         if not stripped:
             continue
 
-        # Fast-switch or one-line evaluation via ':alias' or ':alias <value>'
         target_mode = mode
         payload = raw_input
         if stripped.startswith(":"):
@@ -521,7 +582,9 @@ def interactive_loop(
                 payload = parts[1]
             else:
                 print(
-                    "[Error] Unknown fast-switch mode. Use :b, :h, :d, :e, :a, :u8, :u16 (e.g. ':h deadbeef').\n",
+                    palette.error(
+                        "[Error] Unknown fast-switch mode. Use :b, :h, :d, :e, :a, :u8, :u16.\n"
+                    ),
                     file=sys.stderr,
                 )
                 continue
@@ -533,12 +596,15 @@ def interactive_loop(
                 width_bytes=default_width if target_mode in ("bits", "hex", "decimal", "bytes") else None,
                 little_endian=default_le,
             )
-            print_conversions(data, target_mode, little_endian=le_used)
+            print_conversions(data, target_mode, palette, little_endian=le_used)
         except ValueError as err:
-            print(f"[Error] {err}\n", file=sys.stderr)
+            print(palette.error(f"[Error] {err}\n"), file=sys.stderr)
 
 
 def main() -> None:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
     parser = argparse.ArgumentParser(
         prog="bhdbu-dec",
         description="Decode and convert between Bits, Hex, Decimal, Bytes, ASCII, UTF-8, and UTF-16LE.",
@@ -568,6 +634,11 @@ def main() -> None:
         help="Emit/interpret bytes in Little-Endian order (ideal for x86/x86_64/ARM payloads).",
     )
     parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors (also respects NO_COLOR environment variable).",
+    )
+    parser.add_argument(
         "value",
         nargs="?",
         help="Optional value for one-shot conversion (use '-' or pipe stdin when -m/-s is set).",
@@ -578,6 +649,7 @@ def main() -> None:
         help="Write only raw decoded bytes to stdout (requires one-shot or piped value).",
     )
     args = parser.parse_args()
+    palette = Palette(_colors_enabled(args.no_color))
 
     try:
         width_bytes = _normalize_width(args.width)
@@ -587,12 +659,10 @@ def main() -> None:
                 raise ValueError("The '-s' / '--signed' modifier can only be used with decimal mode.")
             args.mode = "decimal"
 
-        # Detect piped stdin when no positional value is given (or '-' is passed explicitly)
         one_shot_value = args.value
         if one_shot_value == "-" or (one_shot_value is None and not sys.stdin.isatty() and args.mode is not None):
             piped = sys.stdin.read(MAX_INPUT_CHARS + 1)
             _check_length(piped)
-            # Strip trailing newline added by echo/shell for non-text modes
             if args.mode in ("bits", "hex", "decimal", "bytes"):
                 piped = piped.strip()
             else:
@@ -600,7 +670,7 @@ def main() -> None:
             one_shot_value = piped
 
         if one_shot_value is not None:
-            mode = args.mode if args.mode else ask_mode()
+            mode = args.mode if args.mode else ask_mode(palette)
             data, le_used = decode_input(
                 mode,
                 one_shot_value,
@@ -610,24 +680,28 @@ def main() -> None:
             )
             if args.raw:
                 sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
             else:
-                print_conversions(data, mode, little_endian=le_used)
+                print_conversions(data, mode, palette, little_endian=le_used)
             return
 
         if args.raw:
             raise ValueError("'--raw' requires a one-shot value or piped stdin with '-m <mode>'.")
 
         interactive_loop(
+            palette=palette,
             initial_mode=args.mode,
             default_width=width_bytes,
             default_le=args.le,
         )
 
+    except BrokenPipeError:
+        sys.exit(0)
     except (KeyboardInterrupt, EOFError):
         print("\nExiting.")
         sys.exit(0)
     except ValueError as err:
-        print(f"[Error] {err}", file=sys.stderr)
+        print(palette.error(f"[Error] {err}"), file=sys.stderr)
         sys.exit(1)
 
 
