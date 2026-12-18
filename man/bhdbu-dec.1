@@ -1,0 +1,95 @@
+.TH BHDBU-DEC 1 "December 2026" "bhdbu-dec 1.3.0" "User Commands"
+.SH NAME
+bhdbu-dec \- interactive Unix CLI decoder for Bits, Hex, Decimal, Bytes, and Unicode/ASCII
+.SH SYNOPSIS
+.B bhdbu-dec
+[\fB\-m\fR \fIMODE\fR]
+[\fB\-s\fR]
+[\fB\-w\fR \fIWIDTH\fR]
+[\fB\-l\fR]
+[\fB\-\-raw\fR]
+[\fB\-\-no\-color\fR]
+[\fIVALUE\fR]
+.SH DESCRIPTION
+.B bhdbu-dec
+is a zero-dependency Unix command-line utility for decoding and converting data across
+.BR B its,
+.BR H ex,
+.BR D ecimal
+(unsigned and two's complement),
+.BR B ytes,
+and
+.BR U nicode/ASCII
+(ASCII, UTF-8, UTF-16LE).
+.PP
+Results are printed in strict B\-H\-D\-B\-U order, and non-printable terminal control or Unicode formatting characters are sanitized to prevent terminal escape injection when inspecting untrusted payloads.
+.SH OPTIONS
+.TP
+.BR \-m ", " \-\-mode " " \fIMODE\fR
+Select the input format directly. Supported values:
+.BR bits ,
+.BR hex ,
+.BR decimal ,
+.BR bytes ,
+.BR ascii ,
+.BR utf8 ,
+.BR utf16 .
+.TP
+.BR \-s ", " \-\-signed
+Interpret the decimal input as a negative signed two's complement integer (for example,
+.B bhdbu-dec \-s 35
+evaluates
+.BR \-35 ).
+Automatically selects
+.B decimal
+mode.
+.TP
+.BR \-w ", " \-\-width " " \fIWIDTH\fR
+Pad numeric output to a fixed register width:
+.BR 1 ", " 2 ", " 4 ", " 8
+(bytes) or
+.BR 16 ", " 32 ", " 64
+(bits).
+.TP
+.BR \-l ", " \-\-le
+Emit and interpret bytes in Little-Endian order.
+.TP
+.B \-\-raw
+Write raw decoded bytes directly to
+.I stdout
+(requires a one-shot value or piped
+.IR stdin ).
+.TP
+.B \-\-no\-color
+Disable ANSI colors (also respects the
+.B NO_COLOR
+environment variable).
+.SH INTERACTIVE COMMANDS
+When launched without a value,
+.B bhdbu-dec
+enters an interactive REPL loop:
+.TP
+.BI :mode " [value]"
+Fast-switch to another mode (\fB:b\fR, \fB:h\fR, \fB:d\fR, \fB:e\fR, \fB:a\fR, \fB:u8\fR, \fB:u16\fR) or evaluate a single value inline without changing the active mode.
+.TP
+.B change
+Return to the input format selection menu.
+.TP
+.B exit
+Quit the program cleanly.
+.SH EXAMPLES
+.TP
+Start interactive mode:
+.B bhdbu-dec
+.TP
+Decode a negative 32-bit Little-Endian integer:
+.B bhdbu-dec \-s 35 \-w 4 \-l
+.TP
+Decode hex from a pipe and emit raw bytes:
+.B echo "de:ad:be:ef" | bhdbu-dec \-m hex \-\-raw | xxd
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+If set, disables ANSI color output.
+.SH AUTHOR
+Written by alecasol.
