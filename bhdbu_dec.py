@@ -4,7 +4,6 @@ bhdbu-dec - Interactive Unix CLI decoder for Bits, Hex, Decimal, Bytes, and Unic
 """
 
 import argparse
-import codecs
 import sys
 
 try:
@@ -12,8 +11,30 @@ try:
 except ImportError:
     pass
 
+# Safety cap (~64 KB of input text) to prevent accidental memory/CPU spikes on huge pastes
+MAX_INPUT_CHARS = 65_536
+
+_SIMPLE_ESCAPES = {
+    "\\": 0x5C,
+    "'": 0x27,
+    '"': 0x22,
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+}
+
+
+def _check_length(s: str) -> None:
+    if len(s) > MAX_INPUT_CHARS:
+        raise ValueError(f"Input exceeds maximum allowed length ({MAX_INPUT_CHARS} characters).")
+
 
 def decode_from_bits(s: str) -> bytes:
+    _check_length(s)
     cleaned = "".join(s.split())
     if not cleaned:
         raise ValueError("Empty bit input.")
@@ -25,6 +46,7 @@ def decode_from_bits(s: str) -> bytes:
 
 
 def decode_from_hex(s: str) -> bytes:
+    _check_length(s)
     cleaned = s.strip().replace("0x", "").replace("\\x", "").replace(" ", "")
     if not cleaned:
         raise ValueError("Empty hex input.")
@@ -37,6 +59,7 @@ def decode_from_hex(s: str) -> bytes:
 
 
 def decode_from_decimal(s: str) -> bytes:
+    _check_length(s)
     tokens = [t.strip() for t in s.replace(",", " ").split() if t.strip()]
     if not tokens:
         raise ValueError("Empty decimal input.")
@@ -59,12 +82,16 @@ def decode_from_decimal(s: str) -> bytes:
             out.append(val)
         return bytes(out)
     except ValueError as exc:
-        if "invalid literal" in str(exc):
+        msg = str(exc)
+        if "Exceeds the limit" in msg:
+            raise ValueError("Decimal integer has too many digits to convert safely.") from exc
+        if "invalid literal" in msg:
             raise ValueError("Invalid decimal integer found.") from exc
         raise
 
 
 def decode_from_escape_bytes(s: str) -> bytes:
+    _check_length(s)
     cleaned = s.strip()
     if not cleaned:
         raise ValueError("Empty bytes input.")
@@ -72,13 +99,60 @@ def decode_from_escape_bytes(s: str) -> bytes:
         cleaned.startswith("b'") and cleaned.endswith("'")
     ):
         cleaned = cleaned[2:-1]
-    try:
-        return codecs.decode(cleaned, "unicode_escape").encode("latin1")
-    except Exception as exc:
-        raise ValueError(f"Invalid escaped byte sequence: {exc}") from exc
+        if not cleaned:
+            raise ValueError("Empty bytes literal.")
+
+    out = bytearray()
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch != "\\":
+            code = ord(ch)
+            if code > 0xFF:
+                raise ValueError(f"Non-byte character '{ch}' (U+{code:04X}) in byte literal.")
+            out.append(code)
+            i += 1
+            continue
+
+        i += 1
+        if i >= n:
+            raise ValueError("Trailing backslash at end of input.")
+
+        esc = cleaned[i]
+        if esc in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[esc])
+            i += 1
+        elif esc == "x":
+            if i + 2 >= n:
+                raise ValueError("Incomplete \\xHH hex escape sequence.")
+            hex_part = cleaned[i + 1 : i + 3]
+            try:
+                out.append(int(hex_part, 16))
+            except ValueError as exc:
+                raise ValueError(f"Invalid hex escape '\\x{hex_part}'.") from exc
+            i += 3
+        elif "0" <= esc <= "7":
+            oct_digits = esc
+            i += 1
+            for _ in range(2):
+                if i < n and "0" <= cleaned[i] <= "7":
+                    oct_digits += cleaned[i]
+                    i += 1
+                else:
+                    break
+            val = int(oct_digits, 8)
+            if val > 0xFF:
+                raise ValueError(f"Octal escape '\\{oct_digits}' exceeds byte max (0377).")
+            out.append(val)
+        else:
+            raise ValueError(f"Unsupported escape sequence '\\{esc}'.")
+
+    return bytes(out)
 
 
 def decode_from_ascii(s: str) -> bytes:
+    _check_length(s)
     if not s:
         raise ValueError("Empty ASCII input.")
     try:
@@ -88,12 +162,14 @@ def decode_from_ascii(s: str) -> bytes:
 
 
 def decode_from_utf8(s: str) -> bytes:
+    _check_length(s)
     if not s:
         raise ValueError("Empty UTF-8 input.")
     return s.encode("utf-8")
 
 
 def decode_from_utf16(s: str) -> bytes:
+    _check_length(s)
     if not s:
         raise ValueError("Empty UTF-16 input.")
     return s.encode("utf-16")
@@ -134,16 +210,19 @@ def format_ascii_safe(data: bytes) -> str:
 
 def format_utf8_safe(data: bytes) -> str:
     try:
-        return data.decode("utf-8")
+        decoded = data.decode("utf-8")
     except UnicodeDecodeError:
         return "<invalid UTF-8 sequence>"
+    # Neutralize terminal control / ANSI escape / invisible formatting characters
+    return "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in decoded)
 
 
 def format_utf16_safe(data: bytes) -> str:
     try:
-        return repr(data.decode("utf-16"))
+        decoded = data.decode("utf-16")
     except UnicodeDecodeError:
         return "<invalid UTF-16 sequence>"
+    return "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in decoded)
 
 
 def print_conversions(data: bytes, mode: str) -> None:
@@ -158,6 +237,13 @@ def print_conversions(data: bytes, mode: str) -> None:
 
     bit_width = len(data) * 8
     signed_int_out = dec_int_out - (1 << bit_width) if (data[0] & 0x80) else dec_int_out
+
+    try:
+        dec_uint_str = str(dec_int_out)
+        dec_sint_str = str(signed_int_out)
+    except ValueError:
+        dec_uint_str = "<integer exceeds Python safe digit conversion limit>"
+        dec_sint_str = "<integer exceeds Python safe digit conversion limit>"
 
     print(f"\n--- Results ({len(data)} byte{'s' if len(data) != 1 else ''}) ---")
     if mode != "utf16":
@@ -175,8 +261,8 @@ def print_conversions(data: bytes, mode: str) -> None:
         print(f"Shell printf:     printf '{escaped_out}'")
     if mode != "decimal":
         print(f"Decimal (bytes):  {dec_bytes_out}")
-        print(f"Decimal (uint):   {dec_int_out}")
-        print(f"Decimal (2's c):  {signed_int_out}")
+        print(f"Decimal (uint):   {dec_uint_str}")
+        print(f"Decimal (2's c):  {dec_sint_str}")
     print()
 
 
