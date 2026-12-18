@@ -15,3 +15,6 @@ bhdbu-dec = "bhdbu_dec:main"
 
 [tool.setuptools]
 py-modules = ["bhdbu_dec"]
+
+[tool.setuptools.data-files]
+"share/man/man1" = ["man/bhdbu-dec.1"]
