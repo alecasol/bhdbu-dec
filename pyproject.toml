@@ -9,7 +9,9 @@ description = "Interactive Unix CLI decoder for Bits, Hex, Decimal, Bytes, ASCII
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-py-modules = ["bhdbu_dec"]
 
 [project.scripts]
 bhdbu-dec = "bhdbu_dec:main"
+
+[tool.setuptools]
+py-modules = ["bhdbu_dec"]
