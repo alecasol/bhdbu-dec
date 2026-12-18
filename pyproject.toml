@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bhdbu-dec"
+version = "1.0.0"
+description = "Interactive Unix CLI decoder for Bits, Hex, Decimal, Bytes, ASCII, and Unicode (UTF-8/UTF-16)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+py-modules = ["bhdbu_dec"]
+
+[project.scripts]
+bhdbu-dec = "bhdbu_dec:main"
