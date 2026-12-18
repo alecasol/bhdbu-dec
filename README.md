@@ -2,39 +2,102 @@
 
 A zero-dependency Unix CLI decoder and converter for **B**its, **H**ex, **D**ecimal (unsigned & two's complement), **B**ytes, and **U**nicode/ASCII (ASCII, UTF-8, UTF-16). Built for CTF challenges, binary exploitation, and low-level debugging.
 
+## Supported Formats
+
+| Mode | Aliases | Example Input | Description |
+| :--- | :--- | :--- | :--- |
+| `bits` | `1`, `b` | `01100011` or `01000001 01000010` | Binary bitstreams (multiples of 8 bits) |
+| `hex` | `2`, `h` | `deadbeef`, `0xe4`, `\xe4\xed` | Hexadecimal strings (with or without prefixes/spaces) |
+| `decimal` | `3`, `d`, `dec` | `228 237 128` or `65535` | Space/comma-separated byte values (0–255) or a single unsigned integer |
+| `bytes` | `4`, `e` | `\xe4\xed\x80\x82` or `b'\xe2'` | Python-style / C-style escaped byte sequences |
+| `ascii` | `5`, `a` | `hello` | Single-byte ASCII / Latin-1 text |
+| `utf8` | `6`, `u`, `u8` | `hello 💥` | UTF-8 encoded Unicode text |
+| `utf16` | `7`, `u16` | `hello` | UTF-16 encoded text (with BOM) |
+
 ## Installation
 
-### Option 1: via `pipx` (recommended on Linux / macOS)
+Requires **Python 3.10+**.
+
+### Option 1: via `pipx` (Recommended on macOS & Linux)
+
+`pipx` installs Python CLI tools in isolated environments while making them globally available in your shell.
+
+**1. Install `pipx` (if you don't have it yet):**
+
+- **macOS (Homebrew):**
+  ```bash
+  brew install pipx
+  pipx ensurepath
+  ```
+- **Ubuntu / Debian / Kali:**
+  ```bash
+  sudo apt update && sudo apt install -y pipx
+  pipx ensurepath
+  ```
+- **Arch Linux:**
+  ```bash
+  sudo pacman -S python-pipx
+  pipx ensurepath
+  ```
+
+*(Restart your terminal or run `source ~/.zshrc` / `source ~/.bashrc` after running `pipx ensurepath` so `~/.local/bin` is loaded in your `PATH`).*
+
+**2. Install `bhdbu-dec` directly from GitHub:**
 ```bash
-pipx install git+[https://github.com/alecasol/bhdbu-dec.git](https://github.com/alecasol/bhdbu-dec.git)
+pipx install git+https://github.com/alecasol/bhdbu-dec.git
 ```
 
-### Option 2: standalone binary via `curl`
+To update or uninstall later:
 ```bash
-sudo curl -fsSL [https://raw.githubusercontent.com/alecasol/bhdbu-dec/main/bhdbu_dec.py](https://raw.githubusercontent.com/alecasol/bhdbu-dec/main/bhdbu_dec.py) -o /usr/local/bin/bhdbu-dec
+pipx upgrade bhdbu-dec
+pipx uninstall bhdbu-dec
+```
+
+### Option 2: Standalone script via `curl` (No `pipx` required)
+
+Since `bhdbu-dec` uses only the Python standard library, you can download the executable directly into `/usr/local/bin`:
+
+```bash
+sudo curl -fsSL https://raw.githubusercontent.com/alecasol/bhdbu-dec/main/bhdbu_dec.py -o /usr/local/bin/bhdbu-dec
 sudo chmod +x /usr/local/bin/bhdbu-dec
 ```
 
 ## Usage
 
-### Interactive Mode
-Run `bhdbu-dec` with no arguments to pick an input format and decode values continuously:
+### Interactive Mode (REPL)
+Run `bhdbu-dec` with no arguments to choose an input format and decode values continuously:
 
 ```bash
 bhdbu-dec
 ```
 
-- **Continuous prompt:** keeps expecting the active format (e.g. `Enter [BITS] value...`) after each conversion.
-- **`change`**: type `change` at the prompt to return to the format selection menu.
-- **`exit` / `Ctrl+C`**: quit the program cleanly.
+- **Continuous prompt:** keeps expecting the active format (`Enter [BITS] value...`) after every conversion.
+- **`change`**: type `change` at the prompt to switch to a different input format.
+- **`exit` / `Ctrl+C`**: exit cleanly.
 
-Start directly in a specific interactive format with `-m`:
+Jump directly into a specific interactive mode with `-m`:
 ```bash
 bhdbu-dec -m hex
 ```
 
-### One-Shot & Pipe Mode
-Convert a single value directly from the command line, or emit raw decoded bytes (`--raw`) into another program:
+### Example Output
+```text
+Enter [BITS] value ('change' to switch format, 'exit' to quit): 11100010
+
+--- Results (1 byte) ---
+UTF-16:           <invalid UTF-16 sequence>
+UTF-8:            <invalid UTF-8 sequence>
+ASCII:            <0xe2>
+Hex:              e2
+Python bytes:     b"\xe2"
+Shell printf:     printf '\xe2'
+Decimal (bytes):  226
+Decimal (uint):   226
+Decimal (2's c):  -30
+```
+
+### One-Shot & Unix Pipe Mode
+Decode a single value non-interactively, or pass `--raw` to write raw decoded bytes directly to `stdout` (ideal for piping payloads into binaries or CTF challenges):
 
 ```bash
 bhdbu-dec -m bits 01100011
